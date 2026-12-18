@@ -11,7 +11,13 @@ namespace hk::hook {
         return a < b + bSize && b < a + aSize;
     }
 
-    static hk_alwaysinline ptr findMap(size searchSize, svc::InfoType searchRegionAddr, svc::InfoType searchRegionSize) {
+    // congruentTo: when set, the address found is congruent to it modulo 64 KB (cAliasGranule). A host that emulates
+    // MapProcessMemory with file-mapping views (Windows: views start on 64 KB boundaries, at 64 KB section offsets) can
+    // alias a page only at such an address; on the console any page works, so this costs nothing there.
+    static constexpr size cAliasGranule = 0x10000;
+
+    static hk_alwaysinline ptr findMap(size searchSize, svc::InfoType searchRegionAddr, svc::InfoType searchRegionSize,
+                                       ptr congruentTo = 0, bool congruent = false) {
         searchSize = alignUpPage(searchSize);
 
         const u64 regionStart = HK_UNWRAP(svc::GetInfo(searchRegionAddr, svc::PseudoHandle::CurrentProcess, 0));
@@ -23,18 +29,25 @@ namespace hk::hook {
         const u64 heapStart = HK_UNWRAP(svc::GetInfo(svc::InfoType_HeapRegionAddress, svc::PseudoHandle::CurrentProcess, 0));
         const u64 heapSize = HK_UNWRAP(svc::GetInfo(svc::InfoType_HeapRegionSize, svc::PseudoHandle::CurrentProcess, 0));
 
-        size maxPage = (regionSize - searchSize) / cPageSize;
+        const size step = congruent ? cAliasGranule : cPageSize;
+        const ptr first = congruent ? ((regionStart + cAliasGranule - 1) & ~(cAliasGranule - 1)) + (congruentTo & (cAliasGranule - 1))
+                                    : regionStart;
+        size maxPage = (regionStart + regionSize - searchSize - first) / step;
 
         while (true) {
             size randomPage = util::getRandomU64() % maxPage;
 
-            ptr attempt = regionStart + randomPage * cPageSize;
+            ptr attempt = first + randomPage * step;
             svc::MemoryInfo memInfo;
             u32 pageInfo;
 
             HK_ABORT_UNLESS_R(svc::QueryMemory(&memInfo, &pageInfo, attempt));
 
-            if (memInfo.state == svc::MemoryState_Free && attempt + searchSize <= memInfo.base_address + memInfo.size
+            // (congruent: the whole 64 KB-rounded span is free too - the host's view covers it)
+            const ptr spanStart = congruent ? attempt & ~(cAliasGranule - 1) : attempt;
+            const ptr spanEnd = congruent ? (attempt + searchSize + cAliasGranule - 1) & ~(cAliasGranule - 1) : attempt + searchSize;
+            if (memInfo.state == svc::MemoryState_Free && spanStart >= memInfo.base_address
+                && spanEnd <= memInfo.base_address + memInfo.size
                 && !regionsOverlap(attempt, searchSize, aliasStart, aliasSize)
                 && !regionsOverlap(attempt, searchSize, heapStart, heapSize))
                 return attempt;
@@ -43,6 +56,10 @@ namespace hk::hook {
 
     ptr findAslr(size searchSize) {
         return findMap(searchSize, svc::InfoType_AslrRegionAddress, svc::InfoType_AslrRegionSize);
+    }
+
+    ptr findAslrCongruent(size searchSize, ptr congruentTo) {
+        return findMap(searchSize, svc::InfoType_AslrRegionAddress, svc::InfoType_AslrRegionSize, congruentTo, true);
     }
 
     ptr findStack(size searchSize) {
@@ -54,7 +71,7 @@ namespace hk::hook {
         ptrdiff ptrToAlignedDiff = addr - srcAligned;
 
         size uppedSize = alignUpPage(mapSize + ptrToAlignedDiff);
-        ptr dest = findAslr(uppedSize);
+        ptr dest = findAslrCongruent(uppedSize, srcAligned);  // (64 KB-congruent: see findMap)
 
         Handle curProcess;
         HK_ABORT_UNLESS_R(svc::getProcessHandleMesosphere(&curProcess));
